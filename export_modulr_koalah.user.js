@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA - Export Modulr vers Koalah
 // @namespace    https://ltoa-assurances.fr/
-// @version      0.4.13
+// @version      0.4.14
 // @description  Export d'une fiche client Modulr vers Koalah avec contrôle Individuel/Famille.
 // @match        https://courtage.modulr.fr/*
 // @match        https://plateforme.ltoa-assurances.fr/*
@@ -788,12 +788,20 @@
     const table = row.closest('table');
     if (!table || !/^[1-9]\d*$/.test(row.getAttribute('data-entity_id') || '')) return false;
     const columns = [...row.children];
+    // Une ligne de descriptif prolonge la première cellule, sans décaler la colonne produit.
+    const extra = row.nextElementSibling;
+    const described = columns[0]?.matches('td.multiple_row_cell[rowspan="2"]') &&
+      extra?.matches('tr.element_toggle_by_previous.over_second_line:not([data-class_name])') &&
+      extra.children.length===1 && extra.firstElementChild?.tagName==='TD' &&
+      Number(extra.firstElementChild.getAttribute('colspan'))===columns.length;
+    if (columns.some((c,i) => Number(c.getAttribute('colspan') || 1)!==1 ||
+        (Number(c.getAttribute('rowspan') || 1)!==1 && !(i===0 && described)))) return false;
     const headings = [...table.querySelectorAll('tr')].filter(tr =>
       tr.closest('table') === table && [...tr.children].some(el => el.tagName === 'TH'));
     const matches = [];
     for (const tr of headings) {
       const cells = [...tr.children];
-      if (cells.length !== columns.length || [...cells,...columns].some(c =>
+      if (cells.length !== columns.length || cells.some(c =>
         Number(c.getAttribute('colspan') || 1) !== 1 || Number(c.getAttribute('rowspan') || 1) !== 1)) continue;
       cells.forEach((c,i) => {
         if (/^type (?:de|du) devis$/.test(norm(ltoaLines(c).join(' ')))) matches.push(i);
@@ -825,7 +833,7 @@
             [...m.addedNodes].some(n => n.matches?.('table') || n.querySelector?.('table')))) return;
         clearTimeout(timer);
         timer = setTimeout(injectEstimateButtons,150);
-      }).observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-class_name','data-entity_id']});
+      }).observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-class_name','data-entity_id','colspan','rowspan']});
       return;
     }
     if(location.hostname==="plateforme.ltoa-assurances.fr"){
