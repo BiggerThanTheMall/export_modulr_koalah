@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA - Export Modulr vers Koalah
 // @namespace    https://ltoa-assurances.fr/
-// @version      0.4.11
+// @version      0.4.12
 // @description  Export d'une fiche client Modulr vers Koalah avec contrôle Individuel/Famille.
 // @match        https://courtage.modulr.fr/*
 // @match        https://plateforme.ltoa-assurances.fr/*
@@ -26,12 +26,51 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
+    // Work on a clone, including when the page was parsed with DOMParser.
+    function ltoaLines(node) {
+        if (!node) return [];
+        const copy = node.cloneNode(true);
+        copy.querySelectorAll('script,style,textarea,input,button,select,[hidden],.hidden,.ui_copy_button,.contact_line_copy,.modulr-addr-btns,.modulr-age-badge').forEach(el => el.remove());
+        copy.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
+        copy.querySelectorAll('div,p,li').forEach(el => { el.prepend('\n'); el.append('\n'); });
+        return copy.textContent.split(/\r?\n/).map(s => s.replace(/\s+/g,' ').trim()).filter(Boolean);
+    }
+
+    function ltoaAddress(node) {
+        const lines = ltoaLines(node);
+        if (/^france$/i.test(lines.at(-1) || '')) lines.pop();
+        const matches = lines.map(s => s.match(/^(\d{5})\s+(.+)$/u)).filter(Boolean);
+        const postal = matches.length === 1 && matches[0][0] === lines.at(-1) &&
+            /[\p{L}]/u.test(matches[0][2]) ? matches[0] : null;
+        return {
+            full: lines.join(', '), streets: postal ? lines.slice(0,-1) : [],
+            cp: postal?.[1] || '', city: postal?.[2] || ''
+        };
+    }
+
+    // Contact previews and related cards can repeat the primary card's IDs.
+    function ltoaClientCard(doc) {
+        const cards = [...doc.querySelectorAll('.vcard')].filter(n =>
+            !n.closest('#clients_users_and_contacts,#related_clients,.client_association_sub_tab,span.hidden,.icons_cell'));
+        const main = cards.filter(n => n.closest('.entity_info_block_0'));
+        return (main.length ? main : cards).length === 1 ? (main[0] || cards[0]) : null;
+    }
+
+    function ltoaPrimaryAddress(doc) {
+        const card = ltoaClientCard(doc);
+        if (!card && doc.querySelector('.vcard')) return ltoaAddress(null);
+        const scope = card || doc;
+        const main = scope.querySelectorAll('[id="address_block_1"] .address_block_content');
+        const nodes = main.length ? main : scope.querySelectorAll('.address_block_content');
+        return ltoaAddress(nodes.length === 1 ? nodes[0] : null);
+    }
+
   function valueByLabel(doc, wanted) {
     const target = norm(wanted);
     for (const block of doc.querySelectorAll(".car_template_field,.card_template_field")) {
       const ps = block.querySelectorAll("p");
       if (ps.length >= 2 && norm(ps[0].textContent).includes(target)) {
-        const value = clean(ps[1].textContent);
+        const value = ltoaLines(ps[1]).join(" ");
         return norm(value).includes("non renseigne") ? "" : value;
       }
     }
@@ -82,7 +121,8 @@
   }
 
   function parsePerson(doc, explicitId = "") {
-    const cardName = clean(doc.querySelector(".vcard_name")?.textContent);
+    const card = ltoaClientCard(doc);
+    const cardName = clean(card?.querySelector(".vcard_name")?.textContent);
     const pageTitle = clean(doc.querySelector("h1.page_title")?.textContent);
     const id = explicitId || doc.querySelector("#client_id_")?.value || "";
     let civilite = "";
@@ -120,14 +160,10 @@
         if (!prenom) prenom = right;
       }
     }
-    const addressLines = (doc.querySelector("#address_block_1 .address_block_content")?.innerText || "").split(/\n+/).map(clean).filter(Boolean);
-    let codePostal = "", ville = "";
-    for (const line of addressLines) {
-      const m = line.match(/\b(\d{5})\b\s*(.*)$/);
-      if (m) { codePostal = m[1]; ville = clean(m[2]); break; }
-    }
-    const tel = clean(doc.querySelector('a[href^="tel:"]')?.textContent);
-    const emailEl = [...doc.querySelectorAll("a[title]")].find(a => /@/.test(a.getAttribute("title") || ""));
+    const address = ltoaPrimaryAddress(doc);
+    const codePostal = address.cp, ville = address.city;
+    const tel = clean(card?.querySelector('a[href^="tel:"]')?.textContent);
+    const emailEl = [...(card?.querySelectorAll("a[title]") || [])].find(a => /@/.test(a.getAttribute("title") || ""));
     return {
       modulrId:id, civilite, nom, prenom,
       dateNaissance:readBirthDate(doc),
@@ -136,7 +172,7 @@
       nationalite:valueByLabel(doc,"Nationalité"),
       situationFamiliale:valueByLabel(doc,"Situation matrimoniale"),
       regimeSocial:valueByLabel(doc,"Régime social") || valueByLabel(doc,"Statut professionnel") || valueByLabel(doc,"Profession"),
-      adresse:addressLines[0] || "", codePostal, ville, telephone:tel,
+      adresse:address.streets.join(", "), codePostal, ville, telephone:tel,
       email:emailEl ? clean(emailEl.getAttribute("title")) : ""
     };
   }
@@ -202,12 +238,29 @@
     const s=document.createElement("style");
     s.id="ltoa-k-style";
     s.textContent=".ltoa-k-missing{border:2px solid #dc2626!important;background:#fff1f2!important;box-shadow:0 0 0 3px #fecdd3!important;font-weight:600!important}.ltoa-k-label-missing{color:#b91c1c!important;font-weight:800!important}.ltoa-k-row-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid #aebdc9;border-radius:5px;background:#f5f8fa;color:#215c7f;padding:4px 7px;cursor:pointer;font-weight:600;font-size:11px;white-space:nowrap}.ltoa-k-row-btn:hover{background:#e4eef5;border-color:#215c7f}.ltoa-k-row-btn img{width:19px;height:19px;object-fit:contain}.ltoa-modal-head{display:flex;align-items:center;gap:12px;margin-bottom:16px;padding-bottom:13px;border-bottom:1px solid #e1e8ee}.ltoa-modal-head img{width:45px;height:45px;object-fit:contain;padding:5px;border:1px solid #e1e8ee;border-radius:10px}.ltoa-modal-head h2{margin:0;font-size:19px;color:#193552}.ltoa-modal-head p{margin:4px 0 0;font-size:12px;color:#6b7785}#ltoa-k-overlay{position:fixed;inset:0;z-index:999999;background:#0008;display:flex;align-items:center;justify-content:center;font-family:Arial,sans-serif}#ltoa-k-modal{width:min(740px,94vw);max-height:88vh;overflow:auto;background:#fff;border-radius:14px;padding:20px;color:#1d2730;box-shadow:0 20px 70px #0006;font-size:13px}#ltoa-k-modal h3{font-size:13px;margin:15px 0 9px;color:#193552}.ltoa-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 18px;background:#f4f7f9;padding:14px;border-radius:8px}.ltoa-person{border:1px solid #d9e0e5;border-radius:8px;padding:10px;margin:8px 0}.ltoa-warn{color:#9b5b00;font-weight:700}.ltoa-ok{color:#19703d;font-weight:700}.ltoa-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}.ltoa-actions button{border:0;border-radius:7px;padding:10px 14px;cursor:pointer}.ltoa-primary{background:#215c7f;color:#fff;font-weight:700}.ltoa-extra{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.ltoa-extra label{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:600}.ltoa-extra input,.ltoa-extra select{border:1px solid #cad5e2;padding:10px;border-radius:8px;background:white;color:#1d2730}.ltoa-extra .ltoa-missing{border:2px solid #dc5555;background:#fffafa}.ltoa-extra .ltoa-complete{border:2px solid #24945c;background:#f7fff9}.ltoa-extra small{font-size:11px;color:#5b6776}#ltoa-k-banner{position:fixed;right:16px;bottom:16px;top:auto;left:auto;width:min(315px,calc(100vw - 32px));z-index:999999;background:#fff;border:1px solid #bbcedc;border-left:4px solid #215c7f;border-radius:11px;padding:11px 13px;box-shadow:0 5px 22px #0002;font-family:Arial,sans-serif;font-size:12px;line-height:1.5;color:#334155;pointer-events:none}#ltoa-k-banner b{color:#193552}#ltoa-k-status{display:block;margin-top:4px;font-size:11px;color:#64748b}";
+    if (location.hostname === "courtage.modulr.fr") s.textContent += `
+      .ui_button.ltoa-k-row-btn{height:var(--button-height,33px);font:inherit;font-size:13px;font-weight:500;gap:6px;border:1px solid var(--mdr-color-border,#d2dae0);background:var(--mdr-color-surface,#fff);color:var(--mdr-color-text,#131f2e);border-radius:var(--mdr-radius-sm,6px);margin-inline-start:6px;padding:5px 9px}
+      .ui_button.ltoa-k-row-btn img{width:16px;height:16px}
+      .ui_button.ltoa-k-row-btn:is(:hover,:focus-visible){background:var(--mdr-color-surface-page,#f5f6f7);border-color:var(--mdr-color-primary,#688396)}
+      #ltoa-k-overlay{font-family:inherit}
+      #ltoa-k-modal{box-sizing:border-box;border-radius:var(--mdr-radius-lg,12px);background:var(--mdr-color-surface,#fff);color:var(--mdr-color-text,#131f2e);overscroll-behavior:contain}
+      #ltoa-k-modal :is(input,select,button){border-radius:var(--mdr-radius-sm,6px);font-family:inherit}
+      #ltoa-k-modal .ltoa-actions button{min-height:var(--button-height,33px);padding:5px 12px;font-weight:500}
+      #ltoa-k-modal .ltoa-primary{background:var(--mdr-color-primary,#688396);color:var(--mdr-color-on-primary,#fff)}
+      #ltoa-k-modal .ltoa-grid{background:var(--mdr-color-surface-page,#f5f6f7);border-radius:var(--mdr-radius-md,8px)}
+      @media(max-width:600px){#ltoa-k-modal :is(.ltoa-grid,.ltoa-extra){grid-template-columns:1fr}#ltoa-k-modal .ltoa-actions{flex-wrap:wrap}}
+    `;
     document.head.appendChild(s);
   }
 
-  async function openReview() {
+  async function openReview(row) {
+    if (!row?.isConnected || !estimateIsEligible(row) || document.querySelector('#ltoa-k-overlay')) return;
     const principal=parsePerson(document), links=familyLinks(document);
-    const fromDescription=inferFromDescription(descriptions(document));
+    // Do not infer a destination from another estimate or a contract on the same client.
+    const detail = row.nextElementSibling;
+    const scoped = detail?.matches('tr.element_toggle_by_previous:not([data-class_name])') ? detail : row;
+    const bold = [...scoped.querySelectorAll('td span.bold')].map(n=>ltoaLines(n).join(' '));
+    const fromDescription=inferFromDescription([descriptions(scoped),...bold].join('\n'));
     principal.paysRapatriement=fromDescription.paysRapatriement;
     principal.assure12Mois=fromDescription.assure12Mois;
     principal.regimeSocialKoalah=regimeFromModulr(principal.regimeSocial);
@@ -225,6 +278,7 @@
       return '<div class="ltoa-person"><label><input type="checkbox" class="ltoa-member" data-i="'+i+'" checked> <b>'+esc(p.relation)+'</b> — '+esc(p.civilite)+' '+esc(p.prenom)+' '+esc(p.nom)+'</label><div style="margin-left:24px;margin-top:5px">Naissance : '+esc(p.dateNaissance||"Non renseignée")+(missing.length?' <span class="ltoa-warn">· Manque : '+esc(missing.join(", "))+'</span>':' <span class="ltoa-ok">· OK</span>')+'</div></div>';
     }).join("") : "<p>Aucun conjoint/enfant explicite détecté dans les associations Modulr.</p>";
 
+    if (!row.isConnected || !estimateIsEligible(row) || document.querySelector('#ltoa-k-overlay')) return;
     const overlay=document.createElement("div");
     overlay.id="ltoa-k-overlay";
     overlay.innerHTML='<div id="ltoa-k-modal"><div class="ltoa-modal-head"><img alt="" src="https://plateforme.ltoa-assurances.fr/brand/koalah/koalah-mark.png"><div><h2>Export vers KOALAH</h2><p>Contrôlez les données avant leur transfert</p></div></div><h3>Client principal</h3><div class="ltoa-grid"><div><b>Identité</b><br>'+esc(principal.civilite)+' '+esc(principal.prenom)+' '+esc(principal.nom)+'</div><div><b>Naissance</b><br>'+esc(principal.dateNaissance||"Non renseignée")+' '+esc(principal.lieuNaissance||"")+'</div><div><b>Coordonnées</b><br>'+esc(principal.telephone||"—")+'<br>'+esc(principal.email||"—")+'</div><div><b>Adresse</b><br>'+esc(principal.adresse||"—")+'<br>'+esc(principal.codePostal)+' '+esc(principal.ville)+'</div></div><h3>Informations à compléter</h3><div class="ltoa-extra"><label>Date de naissance du souscripteur <input id="ltoa-date-naissance" type="date" value="'+esc(principal.dateNaissance||"")+'" required><small>Vérifiez la date de la fiche principale ModulR avant export</small></label><label>Lieu de naissance <input id="ltoa-naissance" type="text" placeholder="Ville de naissance" value="'+esc(principal.lieuNaissance||"") +'"><small>Récupéré de ModulR, modifiable avant export</small></label><label>Pays de rapatriement <input id="ltoa-pays" type="text" placeholder="À renseigner" value="'+esc(principal.paysRapatriement||"")+'"><small>Détection dans les descriptions ModulR, modifiable</small></label><label>Assuré au cours des 12 derniers mois ? <select id="ltoa-12mois"><option value="">À préciser</option><option value="Oui" '+(principal.assure12Mois==="Oui"?"selected":"")+'>Oui</option><option value="Non" '+(principal.assure12Mois==="Non"?"selected":"")+'>Non</option></select><small>Choix manuel si description inconnue</small></label></div><h3>Type Koalah</h3><label style="margin-right:24px"><input type="radio" name="ltoa-type" value="Individuel" '+(family.length?"":"checked")+'> Individuel</label><label><input type="radio" name="ltoa-type" value="Famille" '+(family.length?"checked":"")+'> Famille</label><div id="ltoa-family"><h3>Famille détectée dans Modulr</h3>'+familyHtml+'</div><p class="ltoa-warn">Les champs spécifiques au devis Koalah absents de Modulr resteront à vérifier dans Koalah.</p><div class="ltoa-actions"><button id="ltoa-cancel">Annuler</button><button id="ltoa-send" class="ltoa-primary">Continuer vers Koalah</button></div></div>';
@@ -708,40 +762,60 @@
   function koalahButton(label){
     const button=document.createElement("button");
     button.type="button";
-    button.className="ltoa-k-row-btn";
+    button.className="ui_button ltoa-k-row-btn";
     button.title="Exporter ce client vers KOALAH";
     button.innerHTML='<img alt="" src="https://plateforme.ltoa-assurances.fr/brand/koalah/koalah-mark.png"><span>'+label+'</span>';
     button.addEventListener("click",event=>{
       event.preventDefault();
       event.stopPropagation();
-      openReview().catch(error=>console.error("[KOALAH] Export impossible",error));
+      const row = button.closest('tr[data-class_name="EstimateData"]');
+      if (!row?.isConnected || !estimateIsEligible(row)) return;
+      openReview(row).catch(error=>console.error("[KOALAH] Export impossible",error));
     });
     return button;
   }
-  function injectEstimateButtons(){
-    if(!location.pathname.includes("/clients_card.php"))return;
-    // ModulR mounts the Devis table in different wrappers depending on layout.
-    const rows=document.querySelectorAll('tr[data-class_name="EstimateData"][data-entity_id]');
-    for(const row of rows){
-      if(row.querySelector(".ltoa-k-row-btn"))continue;
-      const cells=row.querySelectorAll("td");
-      if(cells.length<4||!norm(cells[2]?.textContent).includes("rapatriement"))continue;
-      (row.querySelector("td.icons_cell")||cells[cells.length-1]).appendChild(koalahButton("KOALAH"));
+  function estimateIsEligible(row) {
+    const table = row.closest('table');
+    if (!table || !/^[1-9]\d*$/.test(row.getAttribute('data-entity_id') || '')) return false;
+    const columns = [...row.children];
+    const headings = [...table.querySelectorAll('tr')].filter(tr =>
+      tr.closest('table') === table && [...tr.children].some(el => el.tagName === 'TH'));
+    const matches = [];
+    for (const tr of headings) {
+      const cells = [...tr.children];
+      if (cells.length !== columns.length || [...cells,...columns].some(c =>
+        Number(c.getAttribute('colspan') || 1) !== 1 || Number(c.getAttribute('rowspan') || 1) !== 1)) continue;
+      cells.forEach((c,i) => {
+        if (/^type (?:de|du) devis$/.test(norm(ltoaLines(c).join(' ')))) matches.push(i);
+      });
     }
-    // Only show KOALAH on eligible Devis rows; never render a floating shortcut.
+    return matches.length === 1 && /\brapatriement\b/i.test(norm(ltoaLines(columns[matches[0]]).join(' ')));
+  }
+
+  function injectEstimateButtons(){
+    if(!location.pathname.endsWith("/clients_card.php")) return;
+    document.querySelectorAll('.ltoa-k-row-btn').forEach(button => {
+      const row = button.closest('tr[data-class_name="EstimateData"][data-entity_id]');
+      if (!row || !estimateIsEligible(row)) button.remove();
+    });
+    for(const row of document.querySelectorAll('tr[data-class_name="EstimateData"][data-entity_id]')){
+      if(row.querySelector(".ltoa-k-row-btn") || !estimateIsEligible(row)) continue;
+      const actions = [...row.children].filter(c => c.matches("td.icons_cell"));
+      if (actions.length === 1) actions[0].appendChild(koalahButton("KOALAH"));
+    }
     document.getElementById("ltoa-k-fallback")?.remove();
   }
   async function init(){
     if(location.hostname==="courtage.modulr.fr"){
       injectStyle();
       injectEstimateButtons();
-      // Only monitor newly added estimate rows, not Aircall's controls.
       let timer;
-      new MutationObserver(mutations=>{
-        if(!mutations.some(m=>[...m.addedNodes].some(n=>n.nodeType===1&&(n.matches?.('tr[data-class_name="EstimateData"]')||n.querySelector?.('tr[data-class_name="EstimateData"]')))))return;
+      new MutationObserver(mutations => {
+        if (!mutations.some(m => m.target.parentElement?.closest('table') || m.target.matches?.('table') ||
+            [...m.addedNodes].some(n => n.matches?.('table') || n.querySelector?.('table')))) return;
         clearTimeout(timer);
-        timer=setTimeout(injectEstimateButtons,150);
-      }).observe(document.body,{childList:true,subtree:true});
+        timer = setTimeout(injectEstimateButtons,150);
+      }).observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-class_name','data-entity_id']});
       return;
     }
     if(location.hostname==="plateforme.ltoa-assurances.fr"){
