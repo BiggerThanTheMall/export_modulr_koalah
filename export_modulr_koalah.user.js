@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA - Export Modulr vers Koalah
 // @namespace    https://ltoa-assurances.fr/
-// @version      0.4.12
+// @version      0.4.13
 // @description  Export d'une fiche client Modulr vers Koalah avec contrôle Individuel/Famille.
 // @match        https://courtage.modulr.fr/*
 // @match        https://plateforme.ltoa-assurances.fr/*
@@ -30,7 +30,7 @@
     function ltoaLines(node) {
         if (!node) return [];
         const copy = node.cloneNode(true);
-        copy.querySelectorAll('script,style,textarea,input,button,select,[hidden],.hidden,.ui_copy_button,.contact_line_copy,.modulr-addr-btns,.modulr-age-badge').forEach(el => el.remove());
+        copy.querySelectorAll('script,style,textarea,input,button,select,[hidden],.hidden,.ui_copy_button,.contact_line_copy,.modulr-addr-btns,.modulr-age-badge,#export-btn-container,#export-btn,#export-dropdown').forEach(el => el.remove());
         copy.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
         copy.querySelectorAll('div,p,li').forEach(el => { el.prepend('\n'); el.append('\n'); });
         return copy.textContent.split(/\r?\n/).map(s => s.replace(/\s+/g,' ').trim()).filter(Boolean);
@@ -39,6 +39,10 @@
     function ltoaAddress(node) {
         const lines = ltoaLines(node);
         if (/^france$/i.test(lines.at(-1) || '')) lines.pop();
+        // Certaines adresses séparent la commune du code par un saut de ligne.
+        if (/^\d{5}$/.test(lines.at(-2) || '') && /^[\p{L}][\p{L} .’'()-]*(?:\s+CEDEX\s*\d*)?$/iu.test(lines.at(-1) || '')) {
+            lines.splice(-2,2,lines.slice(-2).join(' '));
+        }
         const matches = lines.map(s => s.match(/^(\d{5})\s+(.+)$/u)).filter(Boolean);
         const postal = matches.length === 1 && matches[0][0] === lines.at(-1) &&
             /[\p{L}]/u.test(matches[0][2]) ? matches[0] : null;
@@ -122,8 +126,8 @@
 
   function parsePerson(doc, explicitId = "") {
     const card = ltoaClientCard(doc);
-    const cardName = clean(card?.querySelector(".vcard_name")?.textContent);
-    const pageTitle = clean(doc.querySelector("h1.page_title")?.textContent);
+    const cardName = clean(ltoaLines(card?.querySelector(".vcard_name")).join(" "));
+    const pageTitle = clean(ltoaLines(doc.querySelector("h1.page_title")).join(" "));
     const id = explicitId || doc.querySelector("#client_id_")?.value || "";
     let civilite = "";
     if (/^Mme\b/i.test(cardName)) civilite = "Mme";
@@ -134,7 +138,7 @@
     // des libellés/boutons ajoutés par d'autres scripts.
     const identity = cardName.replace(/^(Mme|Mlle|M\.?)(\s+)/i, "");
     if (identity) {
-      const upperTail = identity.match(/^(.*?)(\s+)([A-ZÀ-ÖØ-Ý][A-ZÀ-ÖØ-Ý' -]+)$/);
+      const upperTail = !identity.includes(",") && identity.match(/^(.*?)(\s+)([A-ZÀ-ÖØ-Ý][A-ZÀ-ÖØ-Ý' -]+)$/);
       if (upperTail) {
         prenom = clean(upperTail[1]);
         nom = clean(upperTail[3]);
@@ -255,6 +259,8 @@
 
   async function openReview(row) {
     if (!row?.isConnected || !estimateIsEligible(row) || document.querySelector('#ltoa-k-overlay')) return;
+    const estimateId=row.getAttribute('data-entity_id');
+    const page=location.href;
     const principal=parsePerson(document), links=familyLinks(document);
     // Do not infer a destination from another estimate or a contract on the same client.
     const detail = row.nextElementSibling;
@@ -264,7 +270,7 @@
     principal.paysRapatriement=fromDescription.paysRapatriement;
     principal.assure12Mois=fromDescription.assure12Mois;
     principal.regimeSocialKoalah=regimeFromModulr(principal.regimeSocial);
-    const btn=document.activeElement?.closest?.(".ltoa-k-row-btn")||null;
+    const btn=row.querySelector(".ltoa-k-row-btn");
     if(btn){btn.disabled=true;btn.dataset.originalHtml=btn.innerHTML;btn.textContent="Chargement...";}
     const family=await Promise.all(links.map(loadRelative));
     if(btn){btn.disabled=false;btn.innerHTML=btn.dataset.originalHtml||"KOALAH";}
@@ -278,10 +284,11 @@
       return '<div class="ltoa-person"><label><input type="checkbox" class="ltoa-member" data-i="'+i+'" checked> <b>'+esc(p.relation)+'</b> — '+esc(p.civilite)+' '+esc(p.prenom)+' '+esc(p.nom)+'</label><div style="margin-left:24px;margin-top:5px">Naissance : '+esc(p.dateNaissance||"Non renseignée")+(missing.length?' <span class="ltoa-warn">· Manque : '+esc(missing.join(", "))+'</span>':' <span class="ltoa-ok">· OK</span>')+'</div></div>';
     }).join("") : "<p>Aucun conjoint/enfant explicite détecté dans les associations Modulr.</p>";
 
-    if (!row.isConnected || !estimateIsEligible(row) || document.querySelector('#ltoa-k-overlay')) return;
+    if (location.href!==page || row.getAttribute('data-entity_id')!==estimateId || !row.isConnected ||
+        !estimateIsEligible(row) || document.querySelector('#ltoa-k-overlay')) return;
     const overlay=document.createElement("div");
     overlay.id="ltoa-k-overlay";
-    overlay.innerHTML='<div id="ltoa-k-modal"><div class="ltoa-modal-head"><img alt="" src="https://plateforme.ltoa-assurances.fr/brand/koalah/koalah-mark.png"><div><h2>Export vers KOALAH</h2><p>Contrôlez les données avant leur transfert</p></div></div><h3>Client principal</h3><div class="ltoa-grid"><div><b>Identité</b><br>'+esc(principal.civilite)+' '+esc(principal.prenom)+' '+esc(principal.nom)+'</div><div><b>Naissance</b><br>'+esc(principal.dateNaissance||"Non renseignée")+' '+esc(principal.lieuNaissance||"")+'</div><div><b>Coordonnées</b><br>'+esc(principal.telephone||"—")+'<br>'+esc(principal.email||"—")+'</div><div><b>Adresse</b><br>'+esc(principal.adresse||"—")+'<br>'+esc(principal.codePostal)+' '+esc(principal.ville)+'</div></div><h3>Informations à compléter</h3><div class="ltoa-extra"><label>Date de naissance du souscripteur <input id="ltoa-date-naissance" type="date" value="'+esc(principal.dateNaissance||"")+'" required><small>Vérifiez la date de la fiche principale ModulR avant export</small></label><label>Lieu de naissance <input id="ltoa-naissance" type="text" placeholder="Ville de naissance" value="'+esc(principal.lieuNaissance||"") +'"><small>Récupéré de ModulR, modifiable avant export</small></label><label>Pays de rapatriement <input id="ltoa-pays" type="text" placeholder="À renseigner" value="'+esc(principal.paysRapatriement||"")+'"><small>Détection dans les descriptions ModulR, modifiable</small></label><label>Assuré au cours des 12 derniers mois ? <select id="ltoa-12mois"><option value="">À préciser</option><option value="Oui" '+(principal.assure12Mois==="Oui"?"selected":"")+'>Oui</option><option value="Non" '+(principal.assure12Mois==="Non"?"selected":"")+'>Non</option></select><small>Choix manuel si description inconnue</small></label></div><h3>Type Koalah</h3><label style="margin-right:24px"><input type="radio" name="ltoa-type" value="Individuel" '+(family.length?"":"checked")+'> Individuel</label><label><input type="radio" name="ltoa-type" value="Famille" '+(family.length?"checked":"")+'> Famille</label><div id="ltoa-family"><h3>Famille détectée dans Modulr</h3>'+familyHtml+'</div><p class="ltoa-warn">Les champs spécifiques au devis Koalah absents de Modulr resteront à vérifier dans Koalah.</p><div class="ltoa-actions"><button id="ltoa-cancel">Annuler</button><button id="ltoa-send" class="ltoa-primary">Continuer vers Koalah</button></div></div>';
+    overlay.innerHTML='<div id="ltoa-k-modal"><div class="ltoa-modal-head"><img alt="" src="https://plateforme.ltoa-assurances.fr/brand/koalah/koalah-mark.png"><div><h2>Export vers KOALAH · Devis n° '+esc(estimateId)+'</h2><p>Contrôlez les données avant leur transfert</p></div></div><h3>Client principal</h3><div class="ltoa-grid"><div><b>Identité</b><br>'+esc(principal.civilite)+' '+esc(principal.prenom)+' '+esc(principal.nom)+'</div><div><b>Naissance</b><br>'+esc(principal.dateNaissance||"Non renseignée")+' '+esc(principal.lieuNaissance||"")+'</div><div><b>Coordonnées</b><br>'+esc(principal.telephone||"—")+'<br>'+esc(principal.email||"—")+'</div><div><b>Adresse</b><br>'+esc(principal.adresse||"—")+'<br>'+esc(principal.codePostal)+' '+esc(principal.ville)+'</div></div><h3>Informations à compléter</h3><div class="ltoa-extra"><label>Date de naissance du souscripteur <input id="ltoa-date-naissance" type="date" value="'+esc(principal.dateNaissance||"")+'" required><small>Vérifiez la date de la fiche principale ModulR avant export</small></label><label>Lieu de naissance <input id="ltoa-naissance" type="text" placeholder="Ville de naissance" value="'+esc(principal.lieuNaissance||"") +'"><small>Récupéré de ModulR, modifiable avant export</small></label><label>Pays de rapatriement <input id="ltoa-pays" type="text" placeholder="À renseigner" value="'+esc(principal.paysRapatriement||"")+'"><small>Détection dans les descriptions ModulR, modifiable</small></label><label>Assuré au cours des 12 derniers mois ? <select id="ltoa-12mois"><option value="">À préciser</option><option value="Oui" '+(principal.assure12Mois==="Oui"?"selected":"")+'>Oui</option><option value="Non" '+(principal.assure12Mois==="Non"?"selected":"")+'>Non</option></select><small>Choix manuel si description inconnue</small></label></div><h3>Type Koalah</h3><label style="margin-right:24px"><input type="radio" name="ltoa-type" value="Individuel" '+(family.length?"":"checked")+'> Individuel</label><label><input type="radio" name="ltoa-type" value="Famille" '+(family.length?"checked":"")+'> Famille</label><div id="ltoa-family"><h3>Famille détectée dans Modulr</h3>'+familyHtml+'</div><p class="ltoa-warn">Les champs spécifiques au devis Koalah absents de Modulr resteront à vérifier dans Koalah.</p><div class="ltoa-actions"><button id="ltoa-cancel">Annuler</button><button id="ltoa-send" class="ltoa-primary">Continuer vers Koalah</button></div></div>';
     document.body.appendChild(overlay);
 
     const refresh=()=>{ const type=overlay.querySelector('input[name="ltoa-type"]:checked').value; overlay.querySelector("#ltoa-family").style.display=type==="Famille"?"block":"none"; };
@@ -294,6 +301,9 @@
     updateExtra();
     overlay.querySelector("#ltoa-cancel").onclick=()=>overlay.remove();
     overlay.querySelector("#ltoa-send").onclick=async()=>{
+      if (location.href!==page || !row.isConnected || row.getAttribute('data-entity_id')!==estimateId || !estimateIsEligible(row)) {
+        overlay.remove();alert("La fiche ou le devis a changé. Rouvrez l’aperçu depuis la ligne voulue.");return;
+      }
       const typeContrat=overlay.querySelector('input[name="ltoa-type"]:checked').value;
       const birthInput=overlay.querySelector("#ltoa-date-naissance");
       principal.dateNaissance=normalizedBirthDate(birthInput.value);
@@ -305,7 +315,7 @@
       // Missing contract answers are allowed: they stay available for manual KOALAH entry.
       let selected=[];
       if(typeContrat==="Famille") selected=[...overlay.querySelectorAll(".ltoa-member:checked")].map(x=>family[Number(x.dataset.i)]);
-      const payload={source:{modulrClientId:principal.modulrId,url:location.href},typeContrat,principal,conjoint:selected.find(x=>x.relation==="Conjoint")||null,enfants:selected.filter(x=>x.relation==="Enfant")};
+      const payload={source:{modulrClientId:principal.modulrId,estimateId,url:location.href},typeContrat,principal,conjoint:selected.find(x=>x.relation==="Conjoint")||null,enfants:selected.filter(x=>x.relation==="Enfant")};
       const token=TOKEN_PREFIX+Date.now()+"_"+Math.random().toString(36).slice(2);
       const tab=window.open(KOALAH_NEW+"#"+encodeURIComponent(token),token);
       if(!tab){
